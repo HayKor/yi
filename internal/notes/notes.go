@@ -246,13 +246,19 @@ func (s *Store) findByBasename(name string) (string, bool) {
 }
 
 // Create returns the note for an issue, creating it from the standard
-// template if it doesn't exist yet. If Resolve already finds a note
-// for id, Create returns its path unchanged and does not write
-// anything. It creates TasksDir if necessary. If the computed target
-// filename exists but belongs to a different issue, Create returns an
-// error rather than overwriting it. On success (whether the note was
-// just created or already existed), idx is updated.
+// template if it doesn't exist yet. It delegates to CreateWithBody with
+// an empty body.
 func (s *Store) Create(idx *Index, id int, title string) (string, error) {
+	return s.CreateWithBody(idx, id, title, "")
+}
+
+// CreateWithBody is Create with an optional initial body seeded under
+// "## Context" when creating a brand-new note file. If Resolve already
+// finds a note for id, it returns its path unchanged without writing
+// anything. If the computed target filename exists but belongs to a
+// different issue, it returns an error rather than overwriting it. On
+// success, idx is updated.
+func (s *Store) CreateWithBody(idx *Index, id int, title, body string) (string, error) {
 	if err := os.MkdirAll(s.TasksDir, 0o755); err != nil {
 		return "", err
 	}
@@ -272,10 +278,18 @@ func (s *Store) Create(idx *Index, id int, title string) (string, error) {
 		}
 		// Same issue, just missing from idx: treat as found.
 	case os.IsNotExist(err):
-		content := fmt.Sprintf(
-			"---\nissue: %d\n---\n\n# %s\n\n## Context\n\n## Implementation plan\n\n## Notes\n",
-			id, title,
-		)
+		var content string
+		if trimmed := strings.TrimRight(body, "\r\n"); strings.TrimSpace(trimmed) != "" {
+			content = fmt.Sprintf(
+				"---\nissue: %d\n---\n\n# %s\n\n## Context\n\n%s\n\n## Implementation plan\n\n## Notes\n",
+				id, title, trimmed,
+			)
+		} else {
+			content = fmt.Sprintf(
+				"---\nissue: %d\n---\n\n# %s\n\n## Context\n\n## Implementation plan\n\n## Notes\n",
+				id, title,
+			)
+		}
 		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
 			return "", err
 		}
@@ -287,6 +301,23 @@ func (s *Store) Create(idx *Index, id int, title string) (string, error) {
 		idx.byID[id] = path
 	}
 	return path, nil
+}
+
+// StripFrontmatter removes a leading YAML frontmatter block
+// ("--- ... ---") from data, handling both LF and CRLF line endings,
+// and returns the remaining content trimmed of surrounding whitespace.
+// If data has no closed leading frontmatter block, it returns data
+// trimmed as-is.
+func StripFrontmatter(data []byte) string {
+	lines := strings.Split(string(data), "\n")
+	if len(lines) > 0 && strings.TrimRight(lines[0], "\r") == "---" {
+		for i := 1; i < len(lines); i++ {
+			if strings.TrimRight(lines[i], "\r") == "---" {
+				return strings.TrimSpace(strings.Join(lines[i+1:], "\n"))
+			}
+		}
+	}
+	return strings.TrimSpace(string(data))
 }
 
 // replaceH1 replaces the first top-level Markdown heading ("# ...")

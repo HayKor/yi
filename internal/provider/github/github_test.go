@@ -215,6 +215,18 @@ func TestUnknownOptionRejected(t *testing.T) {
 	if !strings.Contains(err.Error(), "baseUrl") {
 		t.Errorf("New() error = %q, want to mention the correct key %q", err.Error(), "baseUrl")
 	}
+
+	_, err = New(context.Background(), provider.Config{
+		Name:       "github",
+		Repository: testOwner + "/" + testRepo,
+		Options:    yamlOptionsNode(t, "project: 1\n"),
+	})
+	if err == nil {
+		t.Fatal("New() error = nil, want error for removed option \"project\"")
+	}
+	if !strings.Contains(err.Error(), `unknown option "project"`) {
+		t.Errorf("New() error = %q, want to contain %q", err.Error(), `unknown option "project"`)
+	}
 }
 
 func TestKnownOptionAccepted(t *testing.T) {

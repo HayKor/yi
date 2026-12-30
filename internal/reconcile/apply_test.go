@@ -4,15 +4,20 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/HayKor/yi/internal/config"
 	"github.com/HayKor/yi/internal/domain"
 	"github.com/HayKor/yi/internal/kanban"
 	"github.com/HayKor/yi/internal/notes"
+	"github.com/HayKor/yi/internal/provider"
 	"github.com/HayKor/yi/internal/provider/fake"
 )
 
@@ -812,5 +817,138 @@ func TestPullTwiceIsNoopLossyTitle(t *testing.T) {
 	plan3 := PlanPush(Input{Cfg: cfg, Board: board2, Remote: remote2, Missing: missing2, HasNote: hasNoteFn(a2)})
 	if !plan3.Empty() {
 		t.Errorf("PlanPush from the same state = %#v, want none", plan3.Changes)
+	}
+}
+
+// --- concurrent remote update batching -------------------------------
+
+type slowTrackingProvider struct {
+	*fake.Provider
+	delay       time.Duration
+	inFlight    atomic.Int64
+	maxInFlight atomic.Int64
+
+	mu         sync.Mutex
+	activeByID map[int]int
+	sameIDRace atomic.Bool
+}
+
+func newSlowTrackingProvider(inner *fake.Provider, delay time.Duration) *slowTrackingProvider {
+	return &slowTrackingProvider{
+		Provider:   inner,
+		delay:      delay,
+		activeByID: make(map[int]int),
+	}
+}
+
+func (s *slowTrackingProvider) UpdateIssue(ctx context.Context, id int, upd provider.IssueUpdate) (domain.Issue, error) {
+	cur := s.inFlight.Add(1)
+	for {
+		prev := s.maxInFlight.Load()
+		if cur <= prev || s.maxInFlight.CompareAndSwap(prev, cur) {
+			break
+		}
+	}
+
+	s.mu.Lock()
+	s.activeByID[id]++
+	if s.activeByID[id] > 1 {
+		s.sameIDRace.Store(true)
+	}
+	s.mu.Unlock()
+
+	defer func() {
+		s.mu.Lock()
+		s.activeByID[id]--
+		s.mu.Unlock()
+		s.inFlight.Add(-1)
+	}()
+
+	time.Sleep(s.delay)
+	return s.Provider.UpdateIssue(ctx, id, upd)
+}
+
+func TestApplyRemoteBatchConcurrent(t *testing.T) {
+	dir := t.TempDir()
+	cfg := applyTestConfig(t, dir, "on-demand")
+
+	var kb strings.Builder
+	kb.WriteString("## Backlog\n\n## Todo\n\n")
+	for i := 1; i <= 16; i++ {
+		fmt.Fprintf(&kb, "- [ ] Issue %d `#%d`\n", i, i)
+	}
+	kb.WriteString("\n## In Progress\n\n## Completed\n")
+	writeKanban(t, cfg.KanbanPath, kb.String())
+
+	inner := fake.New()
+	var changes []Change
+	for i := 1; i <= 16; i++ {
+		inner.Seed(domain.Issue{ID: i, Title: fmt.Sprintf("Issue %d", i), State: domain.IssueOpen, Labels: []string{"status:backlog"}})
+		changes = append(changes, SetStatus{
+			ID:     i,
+			From:   "backlog",
+			To:     "todo",
+			Update: provider.IssueUpdate{AddLabels: []string{"status:todo"}, RemoveLabels: []string{"status:backlog"}},
+		})
+	}
+	changes = append(changes, RenameRemote{ID: 1, From: "Issue 1", To: "Issue 1 renamed"})
+
+	p := newSlowTrackingProvider(inner, 15*time.Millisecond)
+	a, _, logBuf := newApplier(t, cfg, inner)
+	a.Provider = p
+
+	if err := a.Apply(context.Background(), Plan{Changes: changes}); err != nil {
+		t.Fatalf("Apply() error = %v", err)
+	}
+
+	if got := strings.Count(logBuf.String(), "✓ "); got != len(changes) {
+		t.Errorf("logged %d ✓ lines, want %d:\n%s", got, len(changes), logBuf.String())
+	}
+	if max := p.maxInFlight.Load(); max <= 1 || max > maxConcurrentUpdates {
+		t.Errorf("maxInFlight = %d, want in [2, %d]", max, maxConcurrentUpdates)
+	}
+	if p.sameIDRace.Load() {
+		t.Errorf("same issue ID had concurrent UpdateIssue calls")
+	}
+	if got := inner.Issue(1); got.Title != "Issue 1 renamed" || !got.HasLabel("status:todo") {
+		t.Errorf("issue #1 = %+v, want renamed and status:todo", got)
+	}
+}
+
+func TestApplyRemoteBatchStopsOnError(t *testing.T) {
+	dir := t.TempDir()
+	cfg := applyTestConfig(t, dir, "on-demand")
+
+	var kb strings.Builder
+	kb.WriteString("## Backlog\n\n## Todo\n\n")
+	for i := 1; i <= 16; i++ {
+		fmt.Fprintf(&kb, "- [ ] Issue %d `#%d`\n", i, i)
+	}
+	kb.WriteString("\n## In Progress\n\n## Completed\n")
+	writeKanban(t, cfg.KanbanPath, kb.String())
+
+	inner := fake.New()
+	var changes []Change
+	for i := 1; i <= 16; i++ {
+		inner.Seed(domain.Issue{ID: i, Title: fmt.Sprintf("Issue %d", i), State: domain.IssueOpen, Labels: []string{"status:backlog"}})
+		changes = append(changes, SetStatus{
+			ID:     i,
+			From:   "backlog",
+			To:     "todo",
+			Update: provider.IssueUpdate{AddLabels: []string{"status:todo"}, RemoveLabels: []string{"status:backlog"}},
+		})
+	}
+	inner.FailAfter(2, errors.New("boom"))
+
+	p := newSlowTrackingProvider(inner, 10*time.Millisecond)
+	a, _, _ := newApplier(t, cfg, inner)
+	a.Provider = p
+
+	err := a.Apply(context.Background(), Plan{Changes: changes})
+	if err == nil {
+		t.Fatal("Apply() error = nil, want boom error")
+	}
+	if !strings.Contains(err.Error(), "of 16 changes:") || !strings.Contains(err.Error(), "boom") {
+		t.Errorf("Apply() error = %q, want 'applied ... of 16 changes: ... boom'", err.Error())
 	}
 }

@@ -38,11 +38,13 @@ func (MoveCard) isChange() {}
 
 // AddCard adds a new card for an open remote issue that has no card on
 // the board yet, in column To. WithNote mirrors config.NotesAlways.
+// Body, when non-empty, seeds the new note's "## Context" section.
 // Applying it is a pull-side change.
 type AddCard struct {
 	Issue    domain.Issue
 	To       domain.StatusKey
 	WithNote bool
+	Body     string
 }
 
 func (AddCard) isChange() {}
@@ -123,9 +125,6 @@ func (RenameRemote) isChange() {}
 // to print a plan before it's applied.
 func Describe(cfg *config.Config, c Change) string {
 	heading := func(k domain.StatusKey) string {
-		if k == "" {
-			return "-" // a status field value no column maps to
-		}
 		if s, ok := cfg.Status(k); ok {
 			return s.Heading
 		}

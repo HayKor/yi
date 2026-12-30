@@ -2,7 +2,7 @@
 
 `yi` — CLI, который синхронизирует доску [Obsidian Kanban](https://github.com/mgmeyers/obsidian-kanban)
 (`Kanban.md`) и заметки задач (task notes) с issues в трекере задач. Первый и единственный
-на сегодня провайдер — GitHub; архитектура допускает добавление GitLab, SourceCraft и других
+на сегодня провайдер — GitHub; архитектура допускает добавление GitLab и других провайдеров
 без изменения ядра (см. [«Adding a provider»](#adding-a-provider)).
 
 Obsidian остаётся основным UI: вы редактируете карточки на доске и текст заметок прямо там,
@@ -59,8 +59,19 @@ yi pull          # подтягивает все открытые issues на д
 `<project>` — каталог, где лежит `.issue-sync.yml`; все относительные пути в конфиге
 разрешаются от него. `yi` ищет конфиг в таком порядке: флаг `--project`, env `YI_PROJECT`,
 поиск `.issue-sync.yml` вверх от текущего каталога, затем глобальный реестр проектов
-(`$XDG_CONFIG_HOME/yi/config.yml`, иначе `~/.config/yi/config.yml`) — это позволяет запускать
-`yi start 42` прямо из каталога с кодом, если он зарегистрирован там как `git.repository`.
+(`$XDG_CONFIG_HOME/yi/config.yaml`, иначе `~/.config/yi/config.yaml`; также поддерживается
+`config.yml`) — это позволяет запускать `yi` прямо из каталога с кодом или из любого linked
+git worktree (корень основного репозитория определяется автоматически через
+`git rev-parse --git-common-dir`):
+
+```yaml
+# ~/.config/yi/config.yaml
+projects:
+  ~/Projects/yandex-ads: ~/Obsidian/01_Projects/yandexAds
+```
+
+Также сохранена обратная совместимость со списком Obsidian-каталогов (`projects: [...]`),
+где путь к коду берётся из `git.repository` в каждом `.issue-sync.yml`.
 
 ### `.issue-sync.yml`
 
@@ -71,7 +82,6 @@ repository: my-org/yandex-ads
 # Опционально, специфично для провайдера; ядро передаёт секцию провайдеру как есть.
 github:
   baseUrl: https://github.example.com/api/v3/   # GitHub Enterprise
-  project: 1                 # статус в поле Status GitHub Project, а не в labels (см. ниже)
 
 kanban: ./Kanban.md          # default: ./Kanban.md
 tasks: ./Tasks               # default: ./Tasks
@@ -91,7 +101,7 @@ statuses:                    # порядок важен: это порядок 
     label: status:completed
     closeIssue: true
 
-defaultStatus: backlog       # статус для open issue без status-label (или вне проекта); default: первый статус
+defaultStatus: backlog       # статус для open issue без status-label; default: первый статус
 startStatus: in-progress     # куда `yi start` переводит issue; default: "in-progress"
 doneStatus: completed        # куда `yi done` переводит issue; default: первый статус с closeIssue
 
@@ -104,36 +114,6 @@ git:                         # опционально; без секции "git"
     template: "{type}/{issue}-{slug}"
     defaultType: feat
 ```
-
-### Статус в GitHub Projects
-
-Если ваша доска на GitHub — это Project (v2), а не labels, укажите его номер. Номер есть в URL
-проекта: `github.com/users/<owner>/projects/<номер>`.
-
-```yaml
-github:
-  project: 1                 # проект владельца repository
-  # project: my-org/5        # или проект другого владельца (организации)
-```
-
-После этого колонка карточки синхронизируется с полем **Status** проекта, а `label` у статусов
-не нужен: labels `yi` не читает и не меняет. Колонка сопоставляется с опцией Status по
-`heading` без учёта регистра. Если опция называется иначе, укажите её явно:
-
-```yaml
-statuses:
-  in-progress:
-    heading: In Progress
-    projectStatus: Doing     # опция поля Status в проекте
-```
-
-- Если для какой-то колонки опции нет, `yi` сразу остановится и перечислит опции проекта.
-  Лишние опции (например, Review) разрешены. Если у issue стоит такая опция, `pull` не трогает
-  её карточку и выводит warning.
-- Issue, которой нет в проекте, `pull` кладёт в `defaultStatus`. `push` и `yi new` сами
-  добавляют issue в проект и ставят Status.
-- Closed issue по-прежнему попадает в колонку с `closeIssue: true`.
-- Токену нужен scope `project`. Для `gh`: `gh auth refresh -s project`.
 
 ### Аутентификация в GitHub
 
@@ -196,11 +176,28 @@ Changes:
 Apply 1 changes? [y/N] y
 ```
 
-### `yi new "<title>" [--status <key>] [--body <text>]`
+### `yi list [--status <key>] [--json]`
+
+Читает задачи **строго локально** из `Kanban.md` и папки заметок (без сети и без токена
+GitHub). Сохраняет порядок доски; с `--status` фильтрует по ключу колонки. С `--json`
+печатает JSON-массив (`[]`, если пусто) с полями `id` (`null` для черновиков без `#id`),
+`title`, `status`, `heading`, `checked`, `tags`, `meta`, `notePath`, `slug` и `url`
+(вычисляется офлайн для GitHub).
+
+### `yi show <id> [--json]`
+
+Показывает одну задачу с доски и текст её локальной заметки (офлайн, без сети и без токена).
+С `--json` возвращает все поля `yi list` плюс `body` — содержимое заметки без верхнего
+YAML frontmatter (удобно для скриптов и AI-агентов, например `wt-start`).
+
+### `yi new "<title>" [--status <key>] [--body <text>] [--label <name>...] [--json]`
 
 Создаёт issue, затем карточку на доске и заметку задачи (всегда, независимо от
 `notes.create` — это явный запрос) одним шагом, без подтверждения — сама команда уже является
-явным действием. Если создать issue не удалось, `Kanban.md` не меняется:
+явным действием. Флаг `--label` / `-l` можно повторять для добавления дополнительных labels
+(дедупликация без учёта регистра). Если задан `--body`, он также записывается в раздел
+`## Context` новой заметки (существующая заметка никогда не перезаписывается). Если создать
+issue не удалось, `Kanban.md` не меняется:
 
 ```text
 $ yi new "Add OAuth refresh" --status todo
@@ -208,7 +205,13 @@ $ yi new "Add OAuth refresh" --status todo
 ✓ Note Tasks/58 Add OAuth refresh.md
 ```
 
-### `yi start <id> [--type <t>] [--no-branch]`
+### `yi move <id> <status> [--json]`
+
+Переводит issue в статус `<status>` локально и удалённо (если карточки нет на доске — создаёт
+её вместе с заметкой; для статуса с `closeIssue: true` ставит `[x]` и закрывает issue), не
+трогая git-ветки.
+
+### `yi start <id> [--type <t>] [--no-branch] [--json]`
 
 Переводит issue в `startStatus` локально и удалённо (создаёт карточку/заметку, если их ещё
 нет), затем переключает (или создаёт) git-ветку по шаблону `git.branches.template`, если в
@@ -221,7 +224,7 @@ $ yi start 42
 ✓ Switched to feat/42-yandex-oauth
 ```
 
-### `yi done <id>`
+### `yi done <id> [--json]`
 
 Переводит issue в `doneStatus`, ставит галочку на карточке и закрывает issue в remote:
 
@@ -326,6 +329,3 @@ $ yi done 42
 - **GitLab**: `iid` как `ID` issue; `add_labels`/`remove_labels` вместо раздельных вызовов;
   закрытие/открытие через `state_event: close|reopen`; токен `GITLAB_TOKEN`, иначе
   `glab auth token`; `gitlab.baseUrl` для self-hosted инсталляций.
-- **SourceCraft**: сначала нужно исследовать API (числовой ли id, есть ли labels); если
-  labels нет, провайдер может мапить статусы на свой собственный механизм — ядро этого не
-  замечает, так как работает с `Status.Label` как с непрозрачной строкой.

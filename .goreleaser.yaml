@@ -40,8 +40,8 @@ changelog:
 
 release:
   header: |
-    `yi` syncs an Obsidian Kanban board (`Kanban.md`) and task notes with GitHub Issues: status lives in
-    `status:*` labels or in a GitHub Project's Status field (`github.project`). See the README for setup.
+    `yi` syncs an Obsidian Kanban board (`Kanban.md`) and task notes with GitHub Issues via
+    `status:*` labels. See the README for setup.
 
     **Known limitations**
     - GitHub is the only provider so far.

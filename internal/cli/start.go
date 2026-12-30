@@ -30,13 +30,14 @@ func newStartCommand(d Deps) *cobra.Command {
 	}
 	typ := cmd.Flags().String("type", "", "branch type (default: git.branches.defaultType)")
 	noBranch := cmd.Flags().Bool("no-branch", false, "don't touch git")
+	asJSON := cmd.Flags().Bool("json", false, "output as JSON")
 	cmd.RunE = func(cmd *cobra.Command, args []string) error {
-		return runStart(cmd, d, args[0], *typ, *noBranch)
+		return runStart(cmd, d, args[0], *typ, *noBranch, *asJSON)
 	}
 	return cmd
 }
 
-func runStart(cmd *cobra.Command, d Deps, idArg, typeFlag string, noBranch bool) error {
+func runStart(cmd *cobra.Command, d Deps, idArg, typeFlag string, noBranch, asJSON bool) error {
 	id, err := domain.ParseIssueID(idArg)
 	if err != nil {
 		return usageError{err}
@@ -90,17 +91,45 @@ func runStart(cmd *cobra.Command, d Deps, idArg, typeFlag string, noBranch bool)
 		}
 	}
 
-	fmt.Fprintf(d.Stdout, "✓ #%d moved to %s\n", id, startSt.Heading)
-	if remoteOK {
-		fmt.Fprintln(d.Stdout, "✓ Remote issue updated")
-	} else {
-		fmt.Fprintln(d.Stdout, "✓ Remote issue already up to date")
+	branchName := ""
+	if !asJSON {
+		fmt.Fprintf(d.Stdout, "✓ #%d moved to %s\n", id, startSt.Heading)
+		if remoteOK {
+			fmt.Fprintln(d.Stdout, "✓ Remote issue updated")
+		} else {
+			fmt.Fprintln(d.Stdout, "✓ Remote issue already up to date")
+		}
 	}
 
-	if p.cfg.Git == nil || noBranch {
+	if p.cfg.Git != nil && !noBranch {
+		branchName, err = startBranch(ctx, d, p.cfg.Git, id, issue.Title, typeFlag)
+		if err != nil {
+			return err
+		}
+		if !asJSON {
+			fmt.Fprintf(d.Stdout, "✓ Switched to %s\n", branchName)
+		}
+	}
+
+	if !asJSON {
 		return nil
 	}
-	return startBranch(ctx, d, p.cfg.Git, id, issue.Title, typeFlag)
+
+	link := ""
+	if card = p.board.Find(id); card != nil {
+		link = card.Link
+	}
+	notePath, _ := p.store.Resolve(p.index, id, link)
+
+	return writeJSON(d.Stdout, startResultJSON{
+		ID:       id,
+		Title:    issue.Title,
+		Status:   string(start),
+		Heading:  startSt.Heading,
+		URL:      issue.URL,
+		NotePath: notePath,
+		Branch:   branchName,
+	})
 }
 
 // cardHasNote reports whether c already resolves to a task note,
@@ -115,7 +144,7 @@ func cardHasNote(p *project, c *kanban.Card) bool {
 // it, creating it from the current HEAD if it doesn't exist yet. Any
 // git error is reported alongside a reminder that the local/remote
 // changes above were already applied, per spec §6.7.
-func startBranch(ctx context.Context, d Deps, cfg *config.GitConfig, id int, title, typeFlag string) error {
+func startBranch(ctx context.Context, d Deps, cfg *config.GitConfig, id int, title, typeFlag string) (string, error) {
 	typ := typeFlag
 	if typ == "" {
 		typ = cfg.DefaultType
@@ -123,7 +152,7 @@ func startBranch(ctx context.Context, d Deps, cfg *config.GitConfig, id int, tit
 
 	name, err := branch.Name(cfg.BranchTemplate, typ, id, title)
 	if err != nil {
-		return gitFailed(d, err)
+		return "", gitFailed(d, err)
 	}
 
 	openGit := d.OpenGit
@@ -133,12 +162,12 @@ func startBranch(ctx context.Context, d Deps, cfg *config.GitConfig, id int, tit
 	repo := openGit(cfg.Repository)
 
 	if err := repo.CheckBranchName(ctx, name); err != nil {
-		return gitFailed(d, err)
+		return "", gitFailed(d, err)
 	}
 
 	exists, err := repo.BranchExists(ctx, name)
 	if err != nil {
-		return gitFailed(d, err)
+		return "", gitFailed(d, err)
 	}
 
 	if exists {
@@ -147,11 +176,10 @@ func startBranch(ctx context.Context, d Deps, cfg *config.GitConfig, id int, tit
 		err = repo.CreateAndSwitch(ctx, name)
 	}
 	if err != nil {
-		return gitFailed(d, err)
+		return "", gitFailed(d, err)
 	}
 
-	fmt.Fprintf(d.Stdout, "✓ Switched to %s\n", name)
-	return nil
+	return name, nil
 }
 
 // gitFailed tells the user (on Stderr) that the local/remote changes

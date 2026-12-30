@@ -8,7 +8,7 @@
 
 `yi` — standalone CLI, который связывает `Kanban.md` (плагин Obsidian Kanban) и task notes
 в Obsidian с issues удалённого tracker'а. Первый провайдер — GitHub. Архитектура должна
-позволять добавить GitLab, SourceCraft и др. без изменений ядра.
+позволять добавить GitLab и др. без изменений ядра.
 
 ### Входит в первую итерацию
 
@@ -24,8 +24,8 @@
 
 ### Не входит (явно)
 
-`yi pr`, `yi agent`, `yi sync` (bidirectional + state file), GitLab/SourceCraft провайдеры,
-хранение токенов в keyring, GitHub Projects v2. Архитектура учитывает их появление
+`yi pr`, `yi agent`, `yi sync` (bidirectional + state file), GitLab провайдер,
+хранение токенов в keyring. Архитектура учитывает их появление
 (см. §12), но код под них не пишется.
 
 ### Критерии успеха
@@ -603,9 +603,7 @@ yi [--project <dir>] [-v] <command>
 **Новый issue-провайдер (GitLab):** пакет `internal/provider/gitlab` с `init(){ provider.Register("gitlab", New) }`,
 blank-import в `cmd/yi/main.go`, прохождение `providertest`. Специфика: `iid` как `ID`,
 `add_labels`/`remove_labels`, `state_event: close|reopen`, токен `GITLAB_TOKEN` → `glab auth
-token`, `gitlab.baseUrl` для self-hosted. SourceCraft: сначала исследовать API (числовой ли id,
-есть ли labels); если labels нет — провайдер может мапить статусы на свой механизм, ядро это
-не затрагивает, т. к. оно работает с `Status.Label` как с непрозрачной строкой.
+token`, `gitlab.baseUrl` для self-hosted.
 
 **`yi pr`:** отдельный интерфейс `ChangeRequestProvider` (`CreateChangeRequest(head, base,
 title, body)`), регистрируется тем же реестром по отдельности, чтобы провайдер мог
@@ -622,8 +620,7 @@ title, body)`), регистрируется тем же реестром по �
 ## 13. Принятые решения и допущения (на review)
 
 1. Язык — Go; `git` через exec, не go-git.
-2. Статус хранится в labels `status:*`; с `github.project` — в поле Status GitHub Project (v2),
-   см. `2026-10-23-github-projects-status-design.md`.
+2. Статус хранится в labels `status:*`.
 3. `pull` импортирует все open issues; закрытые — только уже присутствующие на доске.
 4. Создание notes настраивается `notes.create: always | on-demand`, default `always`.
 5. Pull переименовывает note при смене title; обратные ссылки в vault не обновляются (warning).

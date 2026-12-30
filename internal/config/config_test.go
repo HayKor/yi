@@ -179,9 +179,9 @@ func TestValidationErrors(t *testing.T) {
 			wantSub: "repository is required",
 		},
 		{
-			name:    "duplicate projectStatus",
-			yaml:    strings.Replace(fullExampleYAML, "    heading: Todo\n", "    heading: Todo\n    projectStatus: backlog\n", 1),
-			wantSub: `duplicate projectStatus "backlog"`,
+			name:    "missing label",
+			yaml:    strings.Replace(fullExampleYAML, "    label: status:todo\n", "", 1),
+			wantSub: "statuses.todo: label is required",
 		},
 		{
 			name:    "yi init placeholder repository",
@@ -307,19 +307,6 @@ func TestValidationErrors(t *testing.T) {
 			t.Fatalf("len(Problems) = %d, want 2 (got %v)", len(ve.Problems), ve.Problems)
 		}
 	})
-
-	t.Run("labels are optional, duplicates are not", func(t *testing.T) {
-		yamlContent := strings.Replace(fullExampleYAML, "    label: status:todo\n", "", 1)
-		yamlContent = strings.Replace(yamlContent, "    label: status:in-progress\n", "", 1)
-		path, _ := writeConfig(t, yamlContent)
-		cfg, err := Load(path)
-		if err != nil {
-			t.Fatalf("Load() without two labels error = %v, want nil (provider checks labels)", err)
-		}
-		if got := cfg.StatusLabels(); len(got) != len(cfg.Statuses)-2 {
-			t.Errorf("StatusLabels() = %v, want only the set labels", got)
-		}
-	})
 }
 
 func TestStatusOf(t *testing.T) {
@@ -383,63 +370,6 @@ func TestStatusOf(t *testing.T) {
 				}
 			} else if len(warnings) != 0 {
 				t.Errorf("warnings = %v, want none", warnings)
-			}
-		})
-	}
-}
-
-func TestProjectStatusDefaultsToHeading(t *testing.T) {
-	yamlContent := strings.Replace(fullExampleYAML, "    heading: In Progress\n", "    heading: In Progress\n    projectStatus: Doing\n", 1)
-	path, _ := writeConfig(t, yamlContent)
-	cfg, err := Load(path)
-	if err != nil {
-		t.Fatalf("Load() error = %v", err)
-	}
-	want := map[domain.StatusKey]string{"backlog": "Backlog", "todo": "Todo", "in-progress": "Doing", "completed": "Completed"}
-	for _, s := range cfg.Statuses {
-		if s.ProjectStatus != want[s.Key] {
-			t.Errorf("statuses.%s ProjectStatus = %q, want %q", s.Key, s.ProjectStatus, want[s.Key])
-		}
-	}
-}
-
-// With a status field, labels are ignored: the field's value picks the
-// column, an empty value means defaultStatus, and an unknown one is
-// reported as "" with a warning.
-func TestStatusOfStatusField(t *testing.T) {
-	path, _ := writeConfig(t, fullExampleYAML)
-	cfg, err := Load(path)
-	if err != nil {
-		t.Fatalf("Load() error = %v", err)
-	}
-
-	field := func(status string, labels ...string) domain.Issue {
-		return domain.Issue{ID: 5, State: domain.IssueOpen, Labels: labels, HasStatusField: true, Status: status}
-	}
-	cases := []struct {
-		name    string
-		issue   domain.Issue
-		wantKey domain.StatusKey
-		warn    string
-	}{
-		{"matching option", field("Todo"), "todo", ""},
-		{"option in another case and spacing", field(" in progress "), "in-progress", ""},
-		{"labels ignored", field("Todo", "status:in-progress"), "todo", ""},
-		{"not on the project", field("", "status:todo"), "backlog", ""},
-		{"unknown option", field("Review"), "", `#5 has project status "Review", which no column maps to`},
-		{"closed wins", domain.Issue{ID: 5, State: domain.IssueClosed, HasStatusField: true, Status: "Todo"}, "completed", ""},
-	}
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			key, warnings := cfg.StatusOf(c.issue)
-			if key != c.wantKey {
-				t.Errorf("StatusOf() key = %q, want %q", key, c.wantKey)
-			}
-			if c.warn == "" && len(warnings) != 0 {
-				t.Errorf("warnings = %v, want none", warnings)
-			}
-			if c.warn != "" && (len(warnings) != 1 || warnings[0] != c.warn) {
-				t.Errorf("warnings = %v, want [%q]", warnings, c.warn)
 			}
 		})
 	}

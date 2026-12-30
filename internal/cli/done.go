@@ -21,13 +21,14 @@ func newDoneCommand(d Deps) *cobra.Command {
 		Short: "Mark an issue done and close it",
 		Args:  asUsageError(cobra.ExactArgs(1)),
 	}
+	asJSON := cmd.Flags().Bool("json", false, "output as JSON")
 	cmd.RunE = func(cmd *cobra.Command, args []string) error {
-		return runDone(cmd, d, args[0])
+		return runDone(cmd, d, args[0], *asJSON)
 	}
 	return cmd
 }
 
-func runDone(cmd *cobra.Command, d Deps, idArg string) error {
+func runDone(cmd *cobra.Command, d Deps, idArg string, asJSON bool) error {
 	id, err := domain.ParseIssueID(idArg)
 	if err != nil {
 		return usageError{err}
@@ -79,6 +80,19 @@ func runDone(cmd *cobra.Command, d Deps, idArg string) error {
 		if err := p.applier(io.Discard).Apply(ctx, reconcile.Plan{Changes: changes}); err != nil {
 			return err
 		}
+	}
+
+	notePath, _ := p.store.Resolve(p.index, id, card.Link)
+
+	if asJSON {
+		return writeJSON(d.Stdout, doneResultJSON{
+			ID:       id,
+			Title:    issue.Title,
+			Status:   string(done),
+			Heading:  doneSt.Heading,
+			URL:      issue.URL,
+			NotePath: notePath,
+		})
 	}
 
 	fmt.Fprintf(d.Stdout, "✓ #%d moved to %s\n", id, doneSt.Heading)

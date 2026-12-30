@@ -94,10 +94,13 @@ func NewRootCommand(d Deps) *cobra.Command {
 
 	root.AddCommand(newVersionCommand(d))
 	root.AddCommand(newInitCommand(d))
+	root.AddCommand(newListCommand(d))
+	root.AddCommand(newShowCommand(d))
 	root.AddCommand(newStatusCommand(d))
 	root.AddCommand(newPullCommand(d))
 	root.AddCommand(newPushCommand(d))
 	root.AddCommand(newNewCommand(d))
+	root.AddCommand(newMoveCommand(d))
 	root.AddCommand(newStartCommand(d))
 	root.AddCommand(newDoneCommand(d))
 

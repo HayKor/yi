@@ -2,6 +2,7 @@ package config
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -175,17 +176,64 @@ func TestResolveNotFound(t *testing.T) {
 }
 
 func TestGlobalConfigPath(t *testing.T) {
-	t.Run("XDG_CONFIG_HOME set", func(t *testing.T) {
+	t.Run("XDG_CONFIG_HOME set defaults to config.yaml", func(t *testing.T) {
+		xdg := t.TempDir()
 		getenv := func(k string) string {
 			if k == "XDG_CONFIG_HOME" {
-				return "/custom/xdg"
+				return xdg
 			}
 			return ""
 		}
 		got := GlobalConfigPath(getenv)
-		want := filepath.Join("/custom/xdg", "yi", "config.yml")
+		want := filepath.Join(xdg, "yi", "config.yaml")
 		if got != want {
 			t.Errorf("GlobalConfigPath() = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("config.yaml takes precedence over config.yml", func(t *testing.T) {
+		xdg := t.TempDir()
+		yiDir := filepath.Join(xdg, "yi")
+		if err := os.MkdirAll(yiDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		yamlPath := filepath.Join(yiDir, "config.yaml")
+		ymlPath := filepath.Join(yiDir, "config.yml")
+		if err := os.WriteFile(yamlPath, []byte("projects: {}\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(ymlPath, []byte("projects: []\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		getenv := func(k string) string {
+			if k == "XDG_CONFIG_HOME" {
+				return xdg
+			}
+			return ""
+		}
+		if got := GlobalConfigPath(getenv); got != yamlPath {
+			t.Errorf("GlobalConfigPath() = %q, want %q", got, yamlPath)
+		}
+	})
+
+	t.Run("falls back to config.yml when config.yaml is absent", func(t *testing.T) {
+		xdg := t.TempDir()
+		yiDir := filepath.Join(xdg, "yi")
+		if err := os.MkdirAll(yiDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		ymlPath := filepath.Join(yiDir, "config.yml")
+		if err := os.WriteFile(ymlPath, []byte("projects: []\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		getenv := func(k string) string {
+			if k == "XDG_CONFIG_HOME" {
+				return xdg
+			}
+			return ""
+		}
+		if got := GlobalConfigPath(getenv); got != ymlPath {
+			t.Errorf("GlobalConfigPath() = %q, want %q", got, ymlPath)
 		}
 	})
 
@@ -196,9 +244,96 @@ func TestGlobalConfigPath(t *testing.T) {
 		if err != nil {
 			t.Fatalf("UserHomeDir: %v", err)
 		}
-		want := filepath.Join(home, ".config", "yi", "config.yml")
-		if got != want {
-			t.Errorf("GlobalConfigPath() = %q, want %q", got, want)
+		wantYAML := filepath.Join(home, ".config", "yi", "config.yaml")
+		wantYML := filepath.Join(home, ".config", "yi", "config.yml")
+		if got != wantYAML && got != wantYML {
+			t.Errorf("GlobalConfigPath() = %q, want %q or %q", got, wantYAML, wantYML)
 		}
 	})
+}
+
+func TestResolveGlobalRegistryMapping(t *testing.T) {
+	outerRepo := t.TempDir()
+	innerRepo := filepath.Join(outerRepo, "CarManager")
+	cwd := filepath.Join(innerRepo, "internal", "api")
+	if err := os.MkdirAll(cwd, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Neither .issue-sync.yml has a git: section.
+	outerProj := t.TempDir()
+	innerProj := t.TempDir()
+	writeResolveConfig(t, outerProj, "")
+	writeResolveConfig(t, innerProj, "")
+
+	globalDir := t.TempDir()
+	globalPath := filepath.Join(globalDir, "config.yaml")
+	content := "projects:\n  " + outerRepo + ": " + outerProj + "\n  " + innerRepo + ": " + innerProj + "\n"
+	if err := os.WriteFile(globalPath, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := Resolve(ResolveInput{Cwd: cwd, GlobalConfigPath: globalPath})
+	if err != nil {
+		t.Fatalf("Resolve() error = %v", err)
+	}
+	want := filepath.Join(innerProj, FileName)
+	if got != want {
+		t.Errorf("Resolve() = %q, want %q (most specific mapping)", got, want)
+	}
+}
+
+func TestResolveGlobalRegistryWorktree(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+
+	run := func(dir string, args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+
+	parent := t.TempDir()
+	mainRepo := filepath.Join(parent, "CarManager")
+	if err := os.MkdirAll(mainRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	run(mainRepo, "init", "-b", "main")
+	run(mainRepo, "-c", "user.email=t@example.com", "-c", "user.name=t", "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "init")
+
+	wtDir := filepath.Join(parent, ".worktrees", "CarManager", "issue-42")
+	if err := os.MkdirAll(filepath.Dir(wtDir), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	run(mainRepo, "worktree", "add", "-b", "fix/42-test", wtDir)
+
+	wtSub := filepath.Join(wtDir, "sub")
+	if err := os.MkdirAll(wtSub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	obsProj := t.TempDir()
+	writeResolveConfig(t, obsProj, "")
+
+	globalPath := filepath.Join(t.TempDir(), "config.yaml")
+	content := "projects:\n  " + mainRepo + ": " + obsProj + "\n"
+	if err := os.WriteFile(globalPath, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	want := filepath.Join(obsProj, FileName)
+	for _, dir := range []string{wtDir, wtSub} {
+		got, err := Resolve(ResolveInput{Cwd: dir, GlobalConfigPath: globalPath})
+		if err != nil {
+			t.Fatalf("Resolve(%s) error = %v", dir, err)
+		}
+		if got != want {
+			t.Errorf("Resolve(%s) = %q, want %q", dir, got, want)
+		}
+	}
 }

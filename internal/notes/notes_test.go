@@ -516,3 +516,98 @@ func TestResolveShortestPathLink(t *testing.T) {
 		}
 	})
 }
+
+func TestCreateWithBody(t *testing.T) {
+	t.Run("seeds Context on new note", func(t *testing.T) {
+		dir := t.TempDir()
+		tasksDir := filepath.Join(dir, "Tasks")
+		s := NewStore(dir, tasksDir)
+		idx := &Index{byID: map[int]string{}}
+
+		path, err := s.CreateWithBody(idx, 42, "Bug fix", "fails on empty input\n")
+		if err != nil {
+			t.Fatalf("CreateWithBody: %v", err)
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := "---\nissue: 42\n---\n\n# Bug fix\n\n## Context\n\nfails on empty input\n\n## Implementation plan\n\n## Notes\n"
+		if string(data) != want {
+			t.Errorf("content = %q, want %q", string(data), want)
+		}
+	})
+
+	t.Run("empty or whitespace body uses standard template", func(t *testing.T) {
+		dir := t.TempDir()
+		tasksDir := filepath.Join(dir, "Tasks")
+		s := NewStore(dir, tasksDir)
+		idx := &Index{byID: map[int]string{}}
+
+		path, err := s.CreateWithBody(idx, 43, "Empty", "   \n")
+		if err != nil {
+			t.Fatalf("CreateWithBody: %v", err)
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := "---\nissue: 43\n---\n\n# Empty\n\n## Context\n\n## Implementation plan\n\n## Notes\n"
+		if string(data) != want {
+			t.Errorf("content = %q, want %q", string(data), want)
+		}
+	})
+
+	t.Run("never overwrites existing note", func(t *testing.T) {
+		dir := t.TempDir()
+		tasksDir := filepath.Join(dir, "Tasks")
+		if err := os.MkdirAll(tasksDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		existing := filepath.Join(tasksDir, "42 Bug fix.md")
+		orig := "---\nissue: 42\n---\n\n# Bug fix\n\n## Context\n\nexisting context\n"
+		if err := os.WriteFile(existing, []byte(orig), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		s := NewStore(dir, tasksDir)
+		idx, err := s.LoadIndex()
+		if err != nil {
+			t.Fatal(err)
+		}
+		path, err := s.CreateWithBody(idx, 42, "Bug fix", "new body should be ignored")
+		if err != nil {
+			t.Fatalf("CreateWithBody: %v", err)
+		}
+		if path != existing {
+			t.Errorf("path = %q, want %q", path, existing)
+		}
+		data, err := os.ReadFile(existing)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(data) != orig {
+			t.Errorf("existing note modified: got %q, want %q", string(data), orig)
+		}
+	})
+}
+
+func TestStripFrontmatter(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"LF frontmatter", "---\nissue: 42\ntags: [bug]\n---\n\n# Title\n\nBody\n", "# Title\n\nBody"},
+		{"CRLF frontmatter", "---\r\nissue: 42\r\n---\r\n\r\n# Title\r\n\r\nBody\r\n", "# Title\r\n\r\nBody"},
+		{"no frontmatter", "\n# Title\n\nBody\n", "# Title\n\nBody"},
+		{"unclosed frontmatter", "---\nissue: 42\n# Title\n", "---\nissue: 42\n# Title"},
+		{"only frontmatter", "---\nissue: 42\n---\n", ""},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := StripFrontmatter([]byte(c.in)); got != c.want {
+				t.Errorf("StripFrontmatter() = %q, want %q", got, c.want)
+			}
+		})
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync"
 
 	"github.com/HayKor/yi/internal/config"
 	"github.com/HayKor/yi/internal/domain"
@@ -14,6 +15,10 @@ import (
 	"github.com/HayKor/yi/internal/notes"
 	"github.com/HayKor/yi/internal/provider"
 )
+
+// maxConcurrentUpdates caps how many remote issue update workers
+// Apply runs at once, matching maxConcurrentFetches in fetch.go.
+const maxConcurrentUpdates = 8
 
 // Applier executes a Plan against Provider and the local board/notes.
 // Board must have been parsed from the file at Cfg.KanbanPath, and
@@ -55,11 +60,31 @@ func (a *Applier) Apply(ctx context.Context, p Plan) error {
 	done := 0
 	var applyErr error
 
-	for _, c := range p.Changes {
+	for i := 0; i < len(p.Changes); {
 		if err := ctx.Err(); err != nil {
 			applyErr = err
 			break
 		}
+		if _, ok := remoteUpdateIssueID(p.Changes[i]); ok {
+			j := i + 1
+			for j < len(p.Changes) {
+				if _, ok := remoteUpdateIssueID(p.Changes[j]); !ok {
+					break
+				}
+				j++
+			}
+			batchDone, batchErr := a.applyRemoteBatch(ctx, p.Changes[i:j], log)
+			done += batchDone
+			if batchErr != nil {
+				applyErr = batchErr
+				break
+			}
+			i = j
+			continue
+		}
+
+		c := p.Changes[i]
+		i++
 		err := a.applyOne(ctx, c, &created, log)
 		if errors.Is(err, errSkipped) {
 			continue // already warned; nothing was applied
@@ -84,6 +109,109 @@ func (a *Applier) Apply(ctx context.Context, p Plan) error {
 	}
 }
 
+// remoteUpdateIssueID reports whether c is a remote update on an
+// existing issue that can be executed concurrently across distinct
+// issue IDs.
+func remoteUpdateIssueID(c Change) (int, bool) {
+	switch v := c.(type) {
+	case SetStatus:
+		return v.ID, true
+	case RenameRemote:
+		return v.ID, true
+	default:
+		return 0, false
+	}
+}
+
+// applyRemoteBatch runs a contiguous slice of remote updates with at
+// most maxConcurrentUpdates workers. Changes for the same issue ID are
+// grouped and run sequentially on a single worker so a status change
+// and rename on one issue never race each other.
+func (a *Applier) applyRemoteBatch(ctx context.Context, batch []Change, log io.Writer) (int, error) {
+	var groups [][]Change
+	groupIdx := make(map[int]int)
+	for _, c := range batch {
+		id, _ := remoteUpdateIssueID(c)
+		if idx, ok := groupIdx[id]; ok {
+			groups[idx] = append(groups[idx], c)
+			continue
+		}
+		groupIdx[id] = len(groups)
+		groups = append(groups, []Change{c})
+	}
+
+	batchCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	ch := make(chan []Change, len(groups))
+	for _, g := range groups {
+		ch <- g
+	}
+	close(ch)
+
+	workers := maxConcurrentUpdates
+	if len(groups) < workers {
+		workers = len(groups)
+	}
+
+	var (
+		mu        sync.Mutex
+		wg        sync.WaitGroup
+		batchDone int
+		firstErr  error
+	)
+
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for g := range ch {
+				for _, c := range g {
+					if batchCtx.Err() != nil {
+						return
+					}
+					err := a.applyRemoteUpdate(batchCtx, c)
+					mu.Lock()
+					if err != nil {
+						if firstErr == nil {
+							firstErr = err
+							cancel()
+						}
+						mu.Unlock()
+						return
+					}
+					batchDone++
+					fmt.Fprintf(log, "✓ %s\n", Describe(a.Cfg, c))
+					mu.Unlock()
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	if firstErr == nil && ctx.Err() != nil {
+		return batchDone, ctx.Err()
+	}
+	return batchDone, firstErr
+}
+
+func (a *Applier) applyRemoteUpdate(ctx context.Context, c Change) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	switch v := c.(type) {
+	case SetStatus:
+		_, err := a.Provider.UpdateIssue(ctx, v.ID, v.Update)
+		return err
+	case RenameRemote:
+		to := v.To
+		_, err := a.Provider.UpdateIssue(ctx, v.ID, provider.IssueUpdate{Title: &to})
+		return err
+	default:
+		return fmt.Errorf("apply: unexpected remote update type %T", c)
+	}
+}
+
 // errSkipped is returned by a change's apply step when it deliberately
 // did nothing (after logging a warning saying why): Apply then neither
 // prints a "✓" line for it nor counts it as applied.
@@ -105,19 +233,8 @@ func (a *Applier) applyOne(ctx context.Context, c Change, created *[]createdIssu
 		return a.Board.SetAlias(v.Card, v.Alias)
 	case CreateIssue:
 		return a.applyCreateIssue(ctx, v, created)
-	case SetStatus:
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		_, err := a.Provider.UpdateIssue(ctx, v.ID, v.Update)
-		return err
-	case RenameRemote:
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		to := v.To
-		_, err := a.Provider.UpdateIssue(ctx, v.ID, provider.IssueUpdate{Title: &to})
-		return err
+	case SetStatus, RenameRemote:
+		return a.applyRemoteUpdate(ctx, c)
 	default:
 		return fmt.Errorf("apply: unknown change type %T", c)
 	}
@@ -147,7 +264,7 @@ func (a *Applier) applyAddCard(v AddCard) error {
 
 	var link string
 	if v.WithNote {
-		notePath, err := a.Notes.Create(a.Index, v.Issue.ID, title)
+		notePath, err := a.Notes.CreateWithBody(a.Index, v.Issue.ID, title, v.Body)
 		if err != nil {
 			return err
 		}
@@ -258,7 +375,7 @@ func (a *Applier) applyCreateIssue(ctx context.Context, v CreateIssue, created *
 	newIssue, err := a.Provider.CreateIssue(ctx, provider.NewIssue{
 		Title:  v.Title,
 		Body:   v.Body,
-		Labels: CreateLabels(a.Provider, toStatus),
+		Labels: CreateLabels(toStatus),
 	})
 	if err != nil {
 		return err
@@ -280,8 +397,7 @@ func (a *Applier) applyCreateIssue(ctx context.Context, v CreateIssue, created *
 		}
 	}
 
-	// Close it for a CloseIssue column, and set its status field when
-	// the provider keeps status there: only now that its id is safe.
+	// Close it for a CloseIssue column: only now that its id is safe.
 	if upd, ok := RemoteUpdateFor(a.Cfg, newIssue, v.Status); ok {
 		if err := ctx.Err(); err != nil {
 			return err

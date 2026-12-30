@@ -26,10 +26,11 @@ type project struct {
 	prov  provider.IssueProvider
 }
 
-// loadProject resolves the project's config (flag is the --project
-// flag's value, "" if unset), loads it, reads and parses Kanban.md,
-// loads the notes index, and constructs the configured provider.
-func loadProject(ctx context.Context, d Deps, flag string) (*project, error) {
+// loadLocalProject resolves the project's config (flag is the
+// --project flag's value, "" if unset), loads it, reads and parses
+// Kanban.md, and loads the notes index, without touching the remote
+// provider or requiring authentication tokens.
+func loadLocalProject(d Deps, flag string) (*project, error) {
 	cwd, err := d.Getwd()
 	if err != nil {
 		return nil, err
@@ -68,21 +69,35 @@ func loadProject(ctx context.Context, d Deps, flag string) (*project, error) {
 		return nil, err
 	}
 
+	return &project{cfg: cfg, board: board, hash: hash, store: store, index: index}, nil
+}
+
+// connectProvider constructs the configured issue provider for cfg.
+func connectProvider(ctx context.Context, d Deps, cfg *config.Config) (provider.IssueProvider, error) {
 	newProvider := d.NewProvider
 	if newProvider == nil {
 		newProvider = provider.New
 	}
-	prov, err := newProvider(ctx, provider.Config{
+	return newProvider(ctx, provider.Config{
 		Name:       cfg.Provider,
 		Repository: cfg.Repository,
-		Statuses:   cfg.Statuses,
 		Options:    cfg.ProviderOptions,
 	})
+}
+
+// loadProject resolves and loads the local project state and connects
+// the configured remote provider.
+func loadProject(ctx context.Context, d Deps, flag string) (*project, error) {
+	p, err := loadLocalProject(d, flag)
 	if err != nil {
 		return nil, err
 	}
-
-	return &project{cfg: cfg, board: board, hash: hash, store: store, index: index, prov: prov}, nil
+	prov, err := connectProvider(ctx, d, p.cfg)
+	if err != nil {
+		return nil, err
+	}
+	p.prov = prov
+	return p, nil
 }
 
 // input builds a reconcile.Input from the project's state plus remote
